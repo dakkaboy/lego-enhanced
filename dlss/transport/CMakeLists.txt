@@ -4,7 +4,7 @@ if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "Build the game-side transport for Windows x86")
 endif()
 find_path(LEGO_CORE_INCLUDE_DIR lego_mod_descriptor.h
-    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../lego-core/include" REQUIRED)
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../lego-core/include" REQUIRED)
 add_library(lego-scene-transport SHARED transport.cpp view.cpp game.cpp ../../visual-enhancements/portraits.cpp)
 target_include_directories(lego-scene-transport PRIVATE "${LEGO_CORE_INCLUDE_DIR}")
 target_compile_features(lego-scene-transport PRIVATE cxx_std_17)
