@@ -18,7 +18,7 @@
 using Microsoft::WRL::ComPtr;
 namespace {
 UINT fitBorderlessMessage{};
-thread_local bool fittingBorderless{};
+thread_local bool fittingBorderless{}, dispatchingScene{};
 void log(const char *message);
 
 void fitBorderlessWindow(HWND window) {
@@ -83,17 +83,19 @@ using Create = HRESULT(WINAPI *)(IDirect3D9 *, UINT, D3DDEVTYPE, HWND, DWORD, D3
 using Present = HRESULT(WINAPI *)(IDirect3DDevice9 *, const RECT *, const RECT *, HWND, const RGNDATA *);
 using Reset = HRESULT(WINAPI *)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
 using Target = HRESULT(WINAPI *)(IDirect3DDevice9 *, DWORD, IDirect3DSurface9 *);
+using EndScene = HRESULT(WINAPI *)(IDirect3DDevice9 *);
 using Draw = HRESULT(WINAPI *)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 using DrawPrimitive = HRESULT(WINAPI *)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
 Create originalCreate{};
 Present originalPresent{};
 Reset originalReset{};
 Target originalTarget{};
+EndScene originalEndScene{};
 Draw originalDraw{};
 DrawPrimitive originalPrimitive{};
 std::filesystem::path worker, gameDirectory;
 IDirect3DDevice9 *game{};
-bool candidate{}, failed{}, enableFG{}, enableAA{}, enableDXR{}, fgFailed{};
+bool candidate{}, failed{}, enableFG{}, enableAA{}, enableDXR{}, fgFailed{}, sceneOnly{};
 bool borderless{}, deviceLost{}, backgroundWindow{}, compositionActive{};
 bool windowSystemKeys{};
 UINT backgroundWidth{}, backgroundHeight{}, originalWidth{}, originalHeight{};
@@ -103,6 +105,7 @@ unsigned long long generatedCount{};
 UINT width{}, height{}, pass{}, worldDraws{};
 unsigned long long frame{}, rendered{};
 std::array<float, 16> camera{};
+ComPtr<IDirect3DSurface9> sceneTarget;
 struct View {
     DlaaView transport;
     unsigned long long last{};
@@ -453,7 +456,54 @@ bool projectionShader(IDirect3DVertexShader9 *shader) {
     shaders.emplace(shader, found);
     return found;
 }
+void dispatchScene(IDirect3DDevice9 *device) {
+    using DrawScene = void (__cdecl *)(IDirect3DDevice9 *, const float *, UINT, UINT, UINT);
+    static const auto drawScene = reinterpret_cast<DrawScene>(
+        GetProcAddress(GetModuleHandleW(L"d3d9.dll"), "lego_core_scene_draw_v1"));
+    if (drawScene && !dispatchingScene) {
+        dispatchingScene = true;
+        drawScene(device, camera.data(), width, height, pass);
+        dispatchingScene = false;
+    }
+}
+
+void rememberNativeScene(IDirect3DDevice9 *device) {
+    if (device != game || failed || dispatchingScene || sceneTarget || pass >= views.size()) return;
+    ComPtr<IDirect3DVertexShader9> shader;
+    if (FAILED(device->GetVertexShader(&shader)) || !shader || !projectionShader(shader.Get()))
+        return;
+    ComPtr<IDirect3DSurface9> color, depth;
+    D3DSURFACE_DESC info{}, depthInfo{};
+    if (FAILED(device->GetRenderTarget(0, &color)) || FAILED(color->GetDesc(&info)) ||
+        FAILED(device->GetDepthStencilSurface(&depth)) || FAILED(depth->GetDesc(&depthInfo)) ||
+        info.Width < 320 || info.Height < 200 ||
+        depthInfo.Width < info.Width || depthInfo.Height < info.Height ||
+        (info.Format != D3DFMT_A8R8G8B8 && info.Format != D3DFMT_X8R8G8B8) ||
+        FAILED(device->GetVertexShaderConstantF(0, camera.data(), 4)))
+        return;
+    sceneTarget = color;
+    width = info.Width;
+    height = info.Height;
+}
+
+void finishNativeScene(IDirect3DDevice9 *device) {
+    if (device != game || !sceneTarget) return;
+    ComPtr<IDirect3DSurface9> current;
+    const bool matchingTarget = SUCCEEDED(device->GetRenderTarget(0, &current)) && current.Get() == sceneTarget.Get();
+    sceneTarget.Reset();
+    if (matchingTarget) {
+        dispatchScene(device);
+        ++pass;
+    }
+}
+
+HRESULT WINAPI endScene(IDirect3DDevice9 *device) {
+    finishNativeScene(device);
+    return originalEndScene(device);
+}
+
 void clear() {
+    sceneTarget.Reset();
     for (auto &view : views) {
         view.transport.clear();
         view.phase = 0;
@@ -517,6 +567,10 @@ bool updateProjection(IDirect3DDevice9 *device, std::array<float, 16> &original)
 }
 HRESULT WINAPI draw(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, INT base, UINT first, UINT count, UINT start,
                     UINT tris) {
+    if (sceneOnly) {
+        rememberNativeScene(d);
+        return originalDraw(d, type, base, first, count, start, tris);
+    }
     if (d == game) inspectShadowMap(d);
     std::array<float, 16> saved{};
     bool changed = updateProjection(d, saved);
@@ -527,6 +581,10 @@ HRESULT WINAPI draw(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, INT base, UINT f
     return hr;
 }
 HRESULT WINAPI primitive(IDirect3DDevice9 *d, D3DPRIMITIVETYPE type, UINT start, UINT count) {
+    if (sceneOnly) {
+        rememberNativeScene(d);
+        return originalPrimitive(d, type, start, count);
+    }
     if (d == game) inspectShadowMap(d);
     std::array<float, 16> saved{};
     bool changed = updateProjection(d, saved);
@@ -547,6 +605,10 @@ bool cameraCut(const View &view) {
     return diff > std::max(1.f, scale * .18f);
 }
 HRESULT WINAPI target(IDirect3DDevice9 *d, DWORD slot, IDirect3DSurface9 *next) {
+    if (sceneOnly) {
+        if (slot == 0 && next != sceneTarget.Get()) finishNativeScene(d);
+        return originalTarget(d, slot, next);
+    }
     if (d == game && materialSurface && next == materialSurface.Get())
         materialSurface.Reset();
     if (d != game || slot != 0 || failed || deviceLost)
@@ -562,8 +624,11 @@ HRESULT WINAPI target(IDirect3DDevice9 *d, DWORD slot, IDirect3DSurface9 *next) 
         ComPtr<IDirect3DSurface9> depth;
         D3DSURFACE_DESC dd{};
         if (SUCCEEDED(d->GetDepthStencilSurface(&depth)) && SUCCEEDED(depth->GetDesc(&dd)) &&
-            dd.Format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')) && dd.Width == width &&
-            dd.Height == height) {
+            dd.Width == width && dd.Height == height) {
+            dispatchScene(d);
+        }
+        if (dd.Width == width && dd.Height == height &&
+            dd.Format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z'))) {
             auto &view = views[pass];
             auto j = jitter();
             if (view.transport.render(d, previous.Get(), depth.Get(), worker, camera, j[0], j[1],
@@ -640,6 +705,7 @@ HRESULT WINAPI present(IDirect3DDevice9 *d, const RECT *a, const RECT *b, HWND w
     projectorAttempts = projectorsBound = 0;
     lights.count = 0;
     materialSurface.Reset();
+    sceneTarget.Reset();
     pass = worldDraws = 0;
     if (!generated) {
         const auto hr = submit();
@@ -747,7 +813,7 @@ HRESULT WINAPI create(IDirect3D9 *api, UINT adapter, D3DDEVTYPE type, HWND windo
     }
     if (SUCCEEDED(hr) && out && *out && !game) {
         ComPtr<IDirect3DDevice9On12> interop;
-        if (FAILED((*out)->QueryInterface(IID_PPV_ARGS(&interop))))
+        if (!sceneOnly && FAILED((*out)->QueryInterface(IID_PPV_ARGS(&interop))))
             return hr;
         game = *out;
         focusWindow = window;
@@ -756,14 +822,15 @@ HRESULT WINAPI create(IDirect3D9 *api, UINT adapter, D3DDEVTYPE type, HWND windo
             if (SetWindowSubclass(window,gameWindow,1,fitMonitor) && fitMonitor)
                 PostMessageW(window,fitBorderlessMessage,0,0);
         }
-        if (!enableAA && !enableDXR && !enableColor && !softenNativeShadows) {
+        if (!sceneOnly && !enableAA && !enableDXR && !enableColor && !softenNativeShadows) {
             hook(game, 16, reset, originalReset);
             return hr;
         }
         failed = !(hook(game, 16, reset, originalReset) && hook(game, 17, present, originalPresent) &&
                    hook(game, 37, target, originalTarget) &&
+                   (!sceneOnly || hook(game, 42, endScene, originalEndScene)) &&
                    hook(game, 81, primitive, originalPrimitive) && hook(game, 82, draw, originalDraw));
-        log(failed ? "Device hook failed" : "D3D9On12 scene hooks installed");
+        log(failed ? "Device hook failed" : (sceneOnly ? "D3D9 scene hooks installed" : "D3D9On12 scene hooks installed"));
     }
     return hr;
 }
@@ -810,6 +877,16 @@ extern "C" __declspec(dllexport) BOOL __cdecl lego_graphics_attach(IDirect3D9 *a
     softenNativeShadows = lego::graphicsSettings::get(L"SoftNativeShadows", 1) != 0;
     enableAA = lego::graphicsSettings::get(L"Mode", 0)==lego::graphicsSettings::dlaa;
     enableFG = enableAA && lego::graphicsSettings::get(L"FrameGeneration", 0) == 2;
+    return hook(api, 16, create, originalCreate);
+}
+
+extern "C" __declspec(dllexport) BOOL __cdecl lego_graphics_attach_scene(IDirect3D9 *api) {
+    if (!api) return FALSE;
+    wchar_t exe[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!length || length >= MAX_PATH) return FALSE;
+    gameDirectory = std::filesystem::path(exe).parent_path();
+    sceneOnly = true;
     return hook(api, 16, create, originalCreate);
 }
 
